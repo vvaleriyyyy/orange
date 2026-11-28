@@ -29,7 +29,7 @@ enum CropRatio: CaseIterable, Identifiable {
     }
 }
 
-private enum Corner: CaseIterable {
+enum Corner: CaseIterable {
     case topLeft, topRight, bottomLeft, bottomRight
 
     func point(in r: CGRect) -> CGPoint {

@@ -13,3 +13,6 @@ __pycache__/
 .env.*
 !.env.example
 .claude/settings.local.json
+
+# Чужое видео-референс, не публикуем
+reference.mp4

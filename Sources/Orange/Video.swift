@@ -1,5 +1,4 @@
 import AVFoundation
-import AVKit
 import AppKit
 import ImageIO
 import UniformTypeIdentifiers
@@ -30,6 +29,85 @@ enum Video {
             let (ext, type) = container(for: url)
             let out = Converter.output(for: url, suffix: " Trimmed", ext: ext)
             try await export(AVURLAsset(url: url), preset: AVAssetExportPresetPassthrough, to: out, type: type, timeRange: range)
+            return out
+        }
+    }
+
+    static func edit(_ url: URL, settings s: VideoEditSettings) throws -> URL {
+        try blocking {
+            let asset = AVURLAsset(url: url)
+            guard let track = try await asset.loadTracks(withMediaType: .video).first else { throw VideoError.noVideo }
+            let (natural, preferred, nominalFPS) = try await track.load(.naturalSize, .preferredTransform, .nominalFrameRate)
+            let duration = try await asset.load(.duration)
+            let range = s.timeRange.intersection(CMTimeRange(start: .zero, duration: duration))
+            guard range.duration.seconds > 0 else { throw VideoError.failed("Пустой диапазон обрезки") }
+
+            let (srcExt, srcType) = container(for: url)
+            var ext = srcExt, type = srcType
+            switch s.format {
+            case .source: break
+            case .mp4: (ext, type) = ("mp4", .mp4)
+            case .mov: (ext, type) = ("mov", .mov)
+            }
+            let out = Converter.output(for: url, suffix: " Edited", ext: ext)
+
+            let composition = AVMutableComposition()
+            guard let videoTrack = composition.addMutableTrack(withMediaType: .video,
+                                                               preferredTrackID: kCMPersistentTrackID_Invalid) else {
+                throw VideoError.failed(nil)
+            }
+            try videoTrack.insertTimeRange(range, of: track, at: .zero)
+            if !s.mute {
+                for source in try await asset.loadTracks(withMediaType: .audio) {
+                    guard let copy = composition.addMutableTrack(withMediaType: .audio,
+                                                                 preferredTrackID: kCMPersistentTrackID_Invalid) else { continue }
+                    try? copy.insertTimeRange(range, of: source, at: .zero)
+                }
+            }
+
+            let oriented = VideoGeometry.oriented(natural: natural, preferred: preferred, quarterTurns: s.quarterTurns,
+                                                  flipH: s.flipH, flipV: s.flipV)
+            let frame = CGRect(origin: .zero, size: oriented.size)
+            var crop = CGRect(x: s.crop.minX.rounded(), y: s.crop.minY.rounded(),
+                              width: s.crop.width.rounded(), height: s.crop.height.rounded()).intersection(frame)
+            if crop.isNull || crop.width < 2 || crop.height < 2 { crop = frame }
+            let scale = VideoGeometry.scale(for: crop.size, maxShortSide: s.maxShortSide)
+
+            if crop == frame, !s.hasOrientationChange, scale >= 0.9999 {
+                videoTrack.preferredTransform = preferred
+                // MP4 с не-H.264 переупаковывать без перекодирования нельзя.
+                let h264 = try await videoCodecs(asset).allSatisfy { $0 == kCMVideoCodecType_H264 }
+                var presets = [AVAssetExportPresetPassthrough, AVAssetExportPresetHighestQuality]
+                if type == .mp4, !h264 { presets.removeFirst() }
+                var failure: Error = VideoError.failed(nil)
+                for preset in presets {
+                    do {
+                        try await export(composition, preset: preset, to: out, type: type)
+                        return out
+                    } catch {
+                        failure = error
+                    }
+                }
+                throw failure
+            }
+
+            let render = VideoGeometry.renderSize(for: crop.size, scale: scale)
+            let transform = oriented.transform
+                .concatenating(CGAffineTransform(translationX: -crop.minX, y: -crop.minY))
+                .concatenating(CGAffineTransform(scaleX: render.width / crop.width, y: render.height / crop.height))
+
+            let layer = AVMutableVideoCompositionLayerInstruction(assetTrack: videoTrack)
+            layer.setTransform(transform, at: .zero)
+            let instruction = AVMutableVideoCompositionInstruction()
+            instruction.timeRange = CMTimeRange(start: .zero, duration: composition.duration)
+            instruction.layerInstructions = [layer]
+            let videoComposition = AVMutableVideoComposition()
+            videoComposition.renderSize = render
+            videoComposition.frameDuration = CMTime(value: 1, timescale: nominalFPS > 0 ? Int32(nominalFPS.rounded()) : 30)
+            videoComposition.instructions = [instruction]
+
+            try await export(composition, preset: AVAssetExportPresetHighestQuality, to: out, type: type,
+                             videoComposition: videoComposition)
             return out
         }
     }
@@ -172,7 +250,7 @@ enum Video {
     }
 
     private static func export(_ asset: AVAsset, preset: String, to url: URL, type: AVFileType,
-                               timeRange: CMTimeRange? = nil) async throws {
+                               timeRange: CMTimeRange? = nil, videoComposition: AVVideoComposition? = nil) async throws {
         guard let session = AVAssetExportSession(asset: asset, presetName: preset) else {
             throw VideoError.failed(nil)
         }
@@ -180,6 +258,7 @@ enum Video {
         session.outputFileType = type
         session.shouldOptimizeForNetworkUse = true
         if let timeRange { session.timeRange = timeRange }
+        if let videoComposition { session.videoComposition = videoComposition }
         await session.export()
         guard session.status == .completed else {
             try? FileManager.default.removeItem(at: url)
@@ -200,91 +279,53 @@ enum Video {
     }
 }
 
-// MARK: - Окно обрезки видео
+// MARK: - Правки видео
 
-/// Встроенный в macOS интерфейс обрезки — тот же, что в QuickTime.
-final class TrimWindowController: NSWindowController, NSWindowDelegate {
-    private static var live: [TrimWindowController] = []
+struct VideoEditSettings {
+    enum Format { case source, mp4, mov }
 
-    private let url: URL
-    private let playerView = AVPlayerView()
-    private var attempts = 0
+    var timeRange: CMTimeRange
+    /// Рамка в пикселях ориентированного кадра, начало — левый верхний угол.
+    var crop: CGRect
+    var quarterTurns = 0
+    var flipH = false
+    var flipV = false
+    var maxShortSide: CGFloat?
+    var mute = false
+    var format: Format = .source
 
-    static func show(url: URL) {
-        let controller = TrimWindowController(url: url)
-        live.append(controller)
-        controller.window?.center()
-        NSApp.activate()
-        controller.showWindow(nil)
-        controller.window?.makeKeyAndOrderFront(nil)
-        controller.beginTrimming()
+    var hasOrientationChange: Bool { quarterTurns % 4 != 0 || flipH || flipV }
+}
+
+/// Геометрия кадра — одна на превью и экспорт.
+enum VideoGeometry {
+    /// natural → preferredTransform → поворот и отражение, каждый раз с возвратом в (0,0).
+    static func oriented(natural: CGSize, preferred: CGAffineTransform, quarterTurns: Int,
+                         flipH: Bool, flipV: Bool) -> (transform: CGAffineTransform, size: CGSize) {
+        var t = normalized(preferred, size: natural)
+        let turns = ((quarterTurns % 4) + 4) % 4
+        if turns != 0 { t = t.concatenating(CGAffineTransform(rotationAngle: CGFloat(turns) * .pi / 2)) }
+        if flipH { t = t.concatenating(CGAffineTransform(scaleX: -1, y: 1)) }
+        if flipV { t = t.concatenating(CGAffineTransform(scaleX: 1, y: -1)) }
+        t = normalized(t, size: natural)
+        let size = CGRect(origin: .zero, size: natural).applying(t).size
+        return (t, CGSize(width: size.width.rounded(), height: size.height.rounded()))
     }
 
-    private init(url: URL) {
-        self.url = url
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 580),
-                              styleMask: [.titled, .closable, .resizable, .miniaturizable],
-                              backing: .buffered, defer: false)
-        window.title = "Обрезка — \(url.lastPathComponent)"
-        window.appearance = NSAppearance(named: .darkAqua)
-        window.backgroundColor = NSColor(Theme.bg)
-        window.minSize = NSSize(width: 560, height: 360)
-        window.isReleasedWhenClosed = false
-        super.init(window: window)
-        window.delegate = self
-        playerView.player = AVPlayer(url: url)
-        playerView.controlsStyle = .inline
-        window.contentView = playerView
+    private static func normalized(_ t: CGAffineTransform, size: CGSize) -> CGAffineTransform {
+        let rect = CGRect(origin: .zero, size: size).applying(t)
+        return t.concatenating(CGAffineTransform(translationX: -rect.minX, y: -rect.minY))
     }
 
-    required init?(coder: NSCoder) { fatalError() }
-
-    /// Плееру нужно мгновение, чтобы загрузить видео, — ждём готовности.
-    private func beginTrimming() {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
-            guard let self, self.window?.isVisible == true else { return }
-            guard self.playerView.canBeginTrimming else {
-                self.attempts += 1
-                if self.attempts < 20 {
-                    self.beginTrimming()
-                } else {
-                    Toast.shared.show("Не получилось", detail: "Это видео нельзя обрезать", isError: true)
-                    self.close()
-                }
-                return
-            }
-            self.playerView.beginTrimming { [weak self] result in
-                guard let self else { return }
-                if result == .okButton { self.export() } else { self.close() }
-            }
-        }
+    /// Масштаб по короткой стороне; только уменьшение.
+    static func scale(for size: CGSize, maxShortSide: CGFloat?) -> CGFloat {
+        guard let maxShortSide, size.width > 0, size.height > 0 else { return 1 }
+        return min(1, maxShortSide / min(size.width, size.height))
     }
 
-    private func export() {
-        guard let item = playerView.player?.currentItem else { return close() }
-        let start = item.reversePlaybackEndTime.isValid ? item.reversePlaybackEndTime : .zero
-        let end = item.forwardPlaybackEndTime.isValid ? item.forwardPlaybackEndTime : item.duration
-        let range = CMTimeRange(start: start, end: end)
-        let url = self.url
-        playerView.player?.pause()
-        close()
-
-        Toast.shared.show("Обрезаю видео…", detail: url.lastPathComponent, busy: true)
-        DispatchQueue.global(qos: .userInitiated).async {
-            let result = Result { try Video.trim(url, range: range) }
-            DispatchQueue.main.async {
-                switch result {
-                case .success(let out):
-                    Toast.shared.show("Готово: \(out.lastPathComponent)", detail: "Нажми, чтобы показать в Finder", reveal: [out])
-                case .failure(let error):
-                    Toast.shared.show("Не получилось", detail: error.localizedDescription, isError: true)
-                }
-            }
-        }
-    }
-
-    func windowWillClose(_ notification: Notification) {
-        playerView.player?.pause()
-        Self.live.removeAll { $0 === self }
+    /// Размер кадра на выходе: чётные числа, как требуют кодеки.
+    static func renderSize(for size: CGSize, scale: CGFloat) -> CGSize {
+        func even(_ v: CGFloat) -> CGFloat { max(2, (v * scale / 2).rounded() * 2) }
+        return CGSize(width: even(size.width), height: even(size.height))
     }
 }

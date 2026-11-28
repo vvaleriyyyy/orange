@@ -142,7 +142,7 @@ struct RingOption: Hashable {
         case .compress: "Уменьшить вес"
         case .crop: "Открыть обрезку"
         case .stripMetadata: "Убрать метаданные и геолокацию"
-        case .trim: "Обрезать по времени"
+        case .trim: "Обрезать время и кадр"
         case .frame: "Первый кадр в JPG"
         case .extractAudio: "Вытащить звук в M4A"
         case .mute: "Убрать звуковую дорожку"
